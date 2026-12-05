@@ -62,8 +62,14 @@ fn main() {
 
     files.par_iter().for_each(|(path, size)| {
         let file = path.as_path();
-        let ext = file.extension().and_then(|x| x.to_str()).unwrap_or_default();
-        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let ext = file
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or_default();
+        let stem = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
         let display = format!("{}.{}", stem, ext);
 
         let pb = mp.add(ProgressBar::new(*size));
