@@ -13,6 +13,9 @@ const MEDIA_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "mp4"];
 /// A file that could not be processed, paired with the reason it failed.
 type Failure = (String, std::io::Error);
 
+/// Media files found in a directory, paired with any entries that could not be read.
+type ScanResult = std::io::Result<(Vec<(PathBuf, u64)>, Vec<Failure>)>;
+
 fn main() {
     let dir = match std::env::args().nth(1) {
         Some(dir) => PathBuf::from(dir),
@@ -170,7 +173,7 @@ fn is_media_extension(ext: &str) -> bool {
 ///
 /// A single unreadable entry is recorded in `failures` rather than aborting the
 /// whole run; only an unreadable directory is propagated to the caller.
-fn scan(dir: &Path) -> std::io::Result<(Vec<(PathBuf, u64)>, Vec<Failure>)> {
+fn scan(dir: &Path) -> ScanResult {
     let mut files = Vec::new();
     let mut failures = Vec::new();
 
