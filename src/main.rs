@@ -1,25 +1,25 @@
 use indicatif::{HumanBytes, MultiProgress, ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 const TICK: Duration = Duration::from_millis(100);
 const CHUNK: usize = 1 << 20;
+const MEDIA_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "mp4"];
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let files: Vec<(std::path::PathBuf, u64)> = std::fs::read_dir(&args[1])
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.path().extension().and_then(|x| x.to_str()).map_or(false, |ext| {
-                ["jpg", "mp4", "png", "webp", "jpeg", "gif"].contains(&ext)
-            })
-        })
-        .map(|e| (e.path(), e.metadata().map_or(0, |m| m.len())))
-        .collect();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = match std::env::args().nth(1) {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            eprintln!("usage: {} <directory>", env!("CARGO_BIN_NAME"));
+            std::process::exit(2);
+        }
+    };
+
+    let files = scan(&dir)?;
 
     let total_bytes: u64 = files.iter().map(|(_, size)| size).sum();
     let total_files = files.len() as u64;
@@ -44,6 +44,7 @@ fn main() {
     .progress_chars("=> ");
 
     let renamed: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    let failures: Mutex<Vec<(String, std::io::Error)>> = Mutex::new(Vec::new());
 
     let finish_file = |pb: &ProgressBar, size: u64| {
         mp.remove(pb);
@@ -54,8 +55,8 @@ fn main() {
 
     files.par_iter().for_each(|(path, size)| {
         let file = path.as_path();
-        let ext = file.extension().unwrap().to_str().unwrap();
-        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let ext = file.extension().and_then(|x| x.to_str()).unwrap_or_default();
+        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         let display = format!("{}.{}", stem, ext);
 
         let pb = mp.add(ProgressBar::new(*size));
@@ -64,26 +65,22 @@ fn main() {
         pb.set_prefix("check");
         pb.set_message(display.clone());
 
-        if stem.len() == 32 && stem.chars().all(|c| c.is_ascii_hexdigit()) {
+        if is_content_hash(stem) {
             finish_file(&pb, *size);
             return;
         }
 
         // Read and hash in chunks so both bars move while large files are processed.
         pb.set_prefix("hashing");
-        let mut reader = std::fs::File::open(file).unwrap();
-        let mut ctx = md5::Context::new();
-        let mut buf = vec![0u8; CHUNK];
-        loop {
-            let n = reader.read(&mut buf).unwrap();
-            if n == 0 {
-                break;
+        let hash = match hash_file(file, &pb, &overall) {
+            Ok(hash) => hash,
+            Err(e) => {
+                report_error(&failures, display, e);
+                finish_file(&pb, *size);
+                return;
             }
-            ctx.consume(&buf[..n]);
-            pb.inc(n as u64);
-            overall.inc(n as u64);
-        }
-        let hash = format!("{:x}", ctx.compute());
+        };
+
         let new_file_name = format!("{}.{}", hash, ext);
         let new_full_name = file.with_file_name(&new_file_name);
 
@@ -91,30 +88,94 @@ fn main() {
             pb.set_prefix("renaming");
             pb.set_message(format!("{} -> {}", display, new_file_name));
             match std::fs::rename(file, &new_full_name) {
-                Ok(_) => renamed.lock().unwrap().push((display, new_file_name)),
+                Ok(()) => renamed.lock().unwrap().push((display, new_file_name)),
+                // On Windows rename fails if the target exists; on Unix it silently
+                // replaces it, so a duplicate is simply dropped there.
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     pb.set_prefix("deleting");
                     pb.set_message(format!("duplicate: {}", display));
-                    std::fs::remove_file(file).unwrap();
+                    if let Err(e) = std::fs::remove_file(file) {
+                        report_error(&failures, display, e);
+                    }
                 }
-                Err(e) => panic!("{}", e),
+                Err(e) => report_error(&failures, display, e),
             }
         }
 
         finish_file(&pb, *size);
     });
 
+    let failures = failures.into_inner().unwrap();
+    let failed = failures.len();
+
     overall.finish_with_message(format!(
-        "done: {} files, {}",
+        "done: {} files, {}{}",
         total_files,
-        HumanBytes(total_bytes)
+        HumanBytes(total_bytes),
+        if failed == 0 {
+            String::new()
+        } else {
+            format!(", {} failed", failed)
+        }
     ));
 
-    let renamed = renamed.into_inner().unwrap();
+    let mut renamed = renamed.into_inner().unwrap();
     if !renamed.is_empty() {
-        println!("\nRenamed files:");
+        renamed.sort();
+        println!("\nRenamed {} file(s):", renamed.len());
         for (old, new) in &renamed {
             println!("  {} -> {}", old, new);
         }
     }
+
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(format!("{} file(s) could not be processed", failed).into())
+    }
+}
+
+/// Lists the media files directly inside `dir`, sorted by path.
+fn scan(dir: &Path) -> std::io::Result<Vec<(PathBuf, u64)>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let is_media = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| MEDIA_EXTENSIONS.iter().any(|known| ext.eq_ignore_ascii_case(known)));
+        if is_media {
+            files.push((path, entry.metadata()?.len()));
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+/// True when `stem` already looks like a hex MD5 digest.
+fn is_content_hash(stem: &str) -> bool {
+    stem.len() == 32 && stem.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Hashes `file` in chunks, advancing both progress bars as bytes are consumed.
+fn hash_file(file: &Path, file_pb: &ProgressBar, overall: &ProgressBar) -> std::io::Result<String> {
+    let mut reader = std::fs::File::open(file)?;
+    let mut ctx = md5::Context::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.consume(&buf[..n]);
+        file_pb.inc(n as u64);
+        overall.inc(n as u64);
+    }
+    Ok(format!("{:x}", ctx.compute()))
+}
+
+fn report_error(failures: &Mutex<Vec<(String, std::io::Error)>>, name: String, err: std::io::Error) {
+    eprintln!("{}: {}", name, err);
+    failures.lock().unwrap().push((name, err));
 }
