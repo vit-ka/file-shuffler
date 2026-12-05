@@ -10,7 +10,10 @@ const TICK: Duration = Duration::from_millis(100);
 const CHUNK: usize = 1 << 20;
 const MEDIA_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "mp4"];
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// A file that could not be processed, paired with the reason it failed.
+type Failure = (String, std::io::Error);
+
+fn main() {
     let dir = match std::env::args().nth(1) {
         Some(dir) => PathBuf::from(dir),
         None => {
@@ -19,8 +22,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let files = match scan(&dir) {
-        Ok(files) => files,
+    let (files, failures) = match scan(&dir) {
+        Ok(result) => result,
         Err(e) => fail(&format!("cannot read {}: {}", dir.display(), e)),
     };
 
@@ -47,7 +50,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .progress_chars("=> ");
 
     let renamed: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-    let failures: Mutex<Vec<(String, std::io::Error)>> = Mutex::new(Vec::new());
+    // Fold in the entries that could not be read while scanning the directory.
+    let failures: Mutex<Vec<Failure>> = Mutex::new(failures);
 
     let finish_file = |pb: &ProgressBar, size: u64| {
         mp.remove(pb);
@@ -78,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let hash = match hash_file(file, &pb, &overall) {
             Ok(hash) => hash,
             Err(e) => {
-                report_error(&failures, display, e);
+                report_error(&mp, &failures, display, e);
                 finish_file(&pb, *size);
                 return;
             }
@@ -98,17 +102,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pb.set_prefix("deleting");
                     pb.set_message(format!("duplicate: {}", display));
                     if let Err(e) = std::fs::remove_file(file) {
-                        report_error(&failures, display, e);
+                        report_error(&mp, &failures, display, e);
                     }
                 }
-                Err(e) => report_error(&failures, display, e),
+                Err(e) => report_error(&mp, &failures, display, e),
             }
         }
 
         finish_file(&pb, *size);
     });
 
-    let failures = failures.into_inner().unwrap();
+    let mut failures = failures.into_inner().unwrap();
     let failed = failures.len();
 
     overall.finish_with_message(format!(
@@ -132,10 +136,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if failed == 0 {
-        Ok(())
-    } else {
-        Err(format!("{} file(s) could not be processed", failed).into())
+        return;
     }
+
+    failures.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    eprintln!("\nFailed {} file(s):", failed);
+    for (name, err) in &failures {
+        eprintln!("  {}: {}", name, err);
+    }
+    std::process::exit(1);
 }
 
 /// Prints `msg` on stderr and exits with a failure status.
@@ -144,22 +153,46 @@ fn fail(msg: &str) -> ! {
     std::process::exit(1);
 }
 
+/// True when `ext` matches one of the extensions we treat as media.
+fn is_media_extension(ext: &str) -> bool {
+    MEDIA_EXTENSIONS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
 /// Lists the media files directly inside `dir`, sorted by path.
-fn scan(dir: &Path) -> std::io::Result<Vec<(PathBuf, u64)>> {
+///
+/// A single unreadable entry is recorded in `failures` rather than aborting the
+/// whole run; only an unreadable directory is propagated to the caller.
+fn scan(dir: &Path) -> std::io::Result<(Vec<(PathBuf, u64)>, Vec<Failure>)> {
     let mut files = Vec::new();
+    let mut failures = Vec::new();
+
     for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                failures.push(("<entry>".to_owned(), e));
+                continue;
+            }
+        };
+
         let path = entry.path();
         let is_media = path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| MEDIA_EXTENSIONS.iter().any(|known| ext.eq_ignore_ascii_case(known)));
+            .is_some_and(is_media_extension);
+
         if is_media {
-            files.push((path, entry.metadata()?.len()));
+            match entry.metadata() {
+                Ok(m) => files.push((path, m.len())),
+                Err(e) => failures.push((path.display().to_string(), e)),
+            }
         }
     }
+
     files.sort_unstable();
-    Ok(files)
+    Ok((files, failures))
 }
 
 /// True when `stem` already looks like a hex MD5 digest.
@@ -184,7 +217,13 @@ fn hash_file(file: &Path, file_pb: &ProgressBar, overall: &ProgressBar) -> std::
     Ok(format!("{:x}", ctx.compute()))
 }
 
-fn report_error(failures: &Mutex<Vec<(String, std::io::Error)>>, name: String, err: std::io::Error) {
-    eprintln!("{}: {}", name, err);
+fn report_error(
+    mp: &MultiProgress,
+    failures: &Mutex<Vec<Failure>>,
+    name: String,
+    err: std::io::Error,
+) {
+    // Draw through the progress stream so redraws cannot clobber the message.
+    let _ = mp.println(format!("{}: {}", name, err));
     failures.lock().unwrap().push((name, err));
 }
