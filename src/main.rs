@@ -19,7 +19,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let files = scan(&dir)?;
+    let files = match scan(&dir) {
+        Ok(files) => files,
+        Err(e) => fail(&format!("cannot read {}: {}", dir.display(), e)),
+    };
 
     let total_bytes: u64 = files.iter().map(|(_, size)| size).sum();
     let total_files = files.len() as u64;
@@ -133,6 +136,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Err(format!("{} file(s) could not be processed", failed).into())
     }
+}
+
+/// Prints `msg` on stderr and exits with a failure status.
+fn fail(msg: &str) -> ! {
+    eprintln!("{}: {}", env!("CARGO_BIN_NAME"), msg);
+    std::process::exit(1);
 }
 
 /// Lists the media files directly inside `dir`, sorted by path.
